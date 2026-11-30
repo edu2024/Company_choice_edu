@@ -14,7 +14,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from data.pipelines.rag import query, retrieve, MIN_SIMILARITY, DEFAULT_K
+from data.pipelines.rag import generate_answer, query, retrieve, MIN_SIMILARITY, DEFAULT_K
 from data.process.rag import COLLECTION_NAME
 
 
@@ -99,6 +99,27 @@ class TestRagPipeline(unittest.TestCase):
         self.assertIn("sources", result)
         self.assertEqual(len(result["sources"]), 1)
         self.assertEqual(result["sources"][0]["source_document"], "insurance-coverage")
+
+    @patch("data.pipelines.rag.LLM_API_KEY", "")
+    def test_generate_answer_fallback_when_no_api_key(self):
+        """generate_answer() returns concatenated chunks when no API key."""
+        chunks = [
+            {
+                "source_document": "insurance-coverage",
+                "section": "United States",
+                "text": "Accepted insurance: BCBS.",
+            },
+        ]
+        answer = generate_answer("What insurance?", chunks)
+        self.assertIn("Based on our policies", answer)
+        self.assertIn("Accepted insurance: BCBS.", answer)
+
+    @patch("data.pipelines.rag.LLM_API_KEY", "")
+    def test_generate_answer_honest_refusal_when_no_chunks(self):
+        """generate_answer() returns honest refusal when chunks are empty."""
+        answer = generate_answer("Unknown question?", [])
+        self.assertIn("sorry", answer.lower())
+        self.assertIn("don't have enough information", answer.lower())
 
     def test_test_queries_json_exists_and_valid(self):
         """Verify that data/eval/test-queries.json exists and has >= 8 entries."""

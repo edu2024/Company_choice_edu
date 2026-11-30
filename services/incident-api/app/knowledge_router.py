@@ -1,7 +1,8 @@
 """
 knowledge_router.py — POST /knowledge/query endpoint for the RAG knowledge base.
 
-Uses the retrieve + query pipeline from data.pipelines.rag.
+Uses the retrieve + generate pipeline from data.pipelines.rag.
+Returns only the generated answer (no sources in the response).
 """
 
 from fastapi import APIRouter, HTTPException
@@ -16,15 +17,8 @@ class QueryRequest(BaseModel):
     question: str
 
 
-class Source(BaseModel):
-    source_document: str
-    section: str
-    score: float
-
-
 class QueryResponse(BaseModel):
     answer: str
-    sources: list[Source]
 
 
 @router.post("/query", response_model=QueryResponse)
@@ -34,7 +28,4 @@ def knowledge_query(body: QueryRequest) -> QueryResponse:
         raise HTTPException(status_code=400, detail="question must not be empty")
 
     result = rag_query(body.question.strip())
-    return QueryResponse(
-        answer=result["answer"],
-        sources=[Source(**s) for s in result["sources"]],
-    )
+    return QueryResponse(answer=result["answer"])
