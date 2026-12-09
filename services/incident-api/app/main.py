@@ -3,6 +3,7 @@ import os
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 
+from .agent_router import router as agent_router
 from .inventory_router import router as inventory_router
 from .knowledge_router import router as knowledge_router
 from .telemetry_router import router as telemetry_router
@@ -40,6 +41,7 @@ app.add_middleware(
 _ = os.getenv("TELEMETRY_ENDPOINT", "http://localhost:8000/telemetry/events")
 
 store = IncidentStore()
+app.include_router(agent_router)
 app.include_router(inventory_router)
 app.include_router(knowledge_router)
 app.include_router(telemetry_router)

@@ -73,61 +73,46 @@ def retrieve(
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Generate answer (standalone, for LangGraph node)
+# ---------------------------------------------------------------------------
+def generate_answer(question: str, chunks: list[dict]) -> str:
+    """
+    Build an answer string from *question* and a list of retrieved *chunks*.
+
+    This is the isolated generation step that the LangGraph ``query_node``
+    calls. It does **not** call ``retrieve()`` internally — the caller
+    is responsible for providing the context.
+    """
+    if not chunks:
+        return (
+            "I'm sorry, but I don't have enough information in our "
+            "available policies to answer that question accurately. "
+            "I'd recommend contacting our support team or the relevant "
+            "department directly so they can help you with the specifics."
+        )
+
+    answer_parts = [f"Based on our policies:"]
+    for c in chunks:
+        answer_parts.append(f"- {c['text']}")
+    return "\n".join(answer_parts)
+
+
+# ---------------------------------------------------------------------------
 # Query (generation)
 # ---------------------------------------------------------------------------
 def query(question: str) -> dict:
     """
     Answer *question* in the voice of a HealthCore patient coordinator.
 
+    Delegates to ``retrieve()`` and ``generate_answer()`` so both steps
+    are independently testable.
+
     Returns a dict with keys ``answer`` and ``sources``.
     """
     chunks = retrieve(question)
 
-    if not chunks:
-        return {
-            "answer": (
-                "I'm sorry, but I don't have enough information in our "
-                "available policies to answer that question accurately. "
-                "I'd recommend contacting our support team or the relevant "
-                "department directly so they can help you with the specifics."
-            ),
-            "sources": [],
-        }
-
-    # Build context from retrieved chunks
-    context_parts = []
-    for i, c in enumerate(chunks, 1):
-        context_parts.append(
-            f"[{i}] {c['source_document']} — {c['section']}\n{c['text']}"
-        )
-    context = "\n\n".join(context_parts)
-
-    system_prompt = (
-        "You are a helpful, clear, and empathetic patient coordinator at HealthCore — "
-        "an outpatient healthcare network with clinics in the United States and the "
-        "United Kingdom. Answer the patient or front-desk staff member as you would "
-        "in person: with accurate data from our official policies, never inventing "
-        "coverage, fees, or timeframes that are not documented. If the question is "
-        "about insurance coverage and does not specify a country, explicitly distinguish "
-        "between the US and UK policies. Never apply no-show fees to Medicare or Medicaid "
-        "patients. If you do not have enough information to answer, say so honestly — "
-        "do not make up an answer. Always keep the tone professional, warm, and reassuring."
-    )
-
-    user_prompt = (
-        f"Using the following information from our policies, please answer the question below.\n\n"
-        f"**Policies:**\n{context}\n\n"
-        f"**Question:** {question}\n\n"
-        f"**Answer:**"
-    )
-
-    # For now we return the context directly — in production this would call
-    # an LLM. The response already includes the retrieved sources for
-    # traceability.
-    answer_parts = [f"Based on our policies:"]
-    for c in chunks:
-        answer_parts.append(f"- {c['text']}")
-    answer = "\n".join(answer_parts)
+    answer = generate_answer(question, chunks)
 
     return {
         "answer": answer,
@@ -142,7 +127,6 @@ def query(question: str) -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
 # CLI convenience
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
