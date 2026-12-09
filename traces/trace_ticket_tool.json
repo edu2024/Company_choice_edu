@@ -1,0 +1,29 @@
+{
+  "trace_id": "run-20261209T194052-708388b8",
+  "question": "¿en qué estado está el ticket a2250c39-8955-45c3-a55d-7985207b0cc0?",
+  "answer": "**Ticket: Fallo en sistema de facturación**\n- **Estado**: new\n- **Severidad**: high\n- **Creado**: 2026-12-09",
+  "retrieved_context_count": 0,
+  "error": null,
+  "trace_steps": [
+    {
+      "node": "receive_question",
+      "order": 1,
+      "output_summary": "question normalised (67 chars)"
+    },
+    {
+      "node": "classify_question",
+      "order": 2,
+      "output_summary": "route=tool, tool=ticket, ticket_id=a2250c39-8955-45c3-a55d-7985207b0cc0"
+    },
+    {
+      "node": "lookup_ticket_node",
+      "order": 3,
+      "output_summary": "ticket lookup found (id=a2250c39-8955-45c3-a55d-7985207b0cc0)"
+    },
+    {
+      "node": "synthesize_node",
+      "order": 4,
+      "output_summary": "synthesised answer (108 chars, route=tool)"
+    }
+  ]
+}

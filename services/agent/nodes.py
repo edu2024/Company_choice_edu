@@ -4,10 +4,48 @@ services/agent/nodes.py — Single-responsibility nodes for the LangGraph agent.
 Each node is a plain function that accepts an ``AgentState`` dict and returns
 a dict of updates to merge into the state.  This keeps every node testable
 in isolation without a running graph.
+
+New nodes added for Part 2 (external tools)
+-------------------------------------------
+- ``classify_question`` — decides whether the question needs RAG, a tool
+  (ticket lookup / inventory), or both, and extracts any ticket ID.
+- ``lookup_ticket_node`` — calls ``tools.lookup_ticket()`` with the
+  extracted ticket ID and stores the structured result.
+- ``synthesize_node`` — produces the final answer from a tool result
+  (or combines tool result + RAG context for the "both" route).
 """
 
 from services.agent.state import AgentState
 from data.pipelines.rag import retrieve, generate_answer
+
+from services.agent.tools import (
+    TicketLookupInput,
+    extract_ticket_id,
+    lookup_ticket,
+)
+
+
+# ---------------------------------------------------------------------------
+# Keywords that signal the question is about tickets / inventory
+# ---------------------------------------------------------------------------
+_TICKET_KEYWORDS = (
+    "ticket", "incident", "incidencia", "issue", "caso",
+    "reporte", "report",
+)
+_INVENTORY_KEYWORDS = (
+    "inventario", "inventory", "stock", "suministro", "supply",
+    "material", "insumo",
+)
+
+
+def _mentions_ticket(question: str) -> bool:
+    q = question.lower()
+    return any(kw in q for kw in _TICKET_KEYWORDS)
+
+
+def _mentions_inventory(question: str) -> bool:
+    q = question.lower()
+    return any(kw in q for kw in _INVENTORY_KEYWORDS)
 
 
 # ---------------------------------------------------------------------------
@@ -29,7 +67,7 @@ def _reset_order_counter() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Nodes
+# Nodes — original (Part 1)
 # ---------------------------------------------------------------------------
 
 def receive_question(state: AgentState) -> dict:
@@ -37,8 +75,6 @@ def receive_question(state: AgentState) -> dict:
 
     - Strips whitespace.
     - Sets ``error`` if the question is empty.
-
-    Always transitions to ``retrieve`` (or ``END`` if empty).
     """
     question = state.get("question", "").strip()
 
@@ -130,6 +166,222 @@ def query_node(state: AgentState) -> dict:
                 "node": "query_node",
                 "order": _next_order(),
                 "output_summary": f"answer generated ({len(answer)} chars)",
+            }
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Nodes — new (Part 2, external tools)
+# ---------------------------------------------------------------------------
+
+def classify_question(state: AgentState) -> dict:
+    """Analyse the question and decide which route to take.
+
+    - If the question mentions tickets/incidents, extract a ticket ID and
+      decide the route (tool, or both if the question also needs RAG).
+    - If the question mentions inventory, route to the inventory tool.
+    - Otherwise, route to RAG only.
+
+    Sets ``route`` to ``"rag"``, ``"tool"``, or ``"both"``.
+    """
+    question = state.get("question", "")
+
+    wants_ticket = _mentions_ticket(question)
+    wants_inventory = _mentions_inventory(question)
+    ticket_id = extract_ticket_id(question) if wants_ticket else None
+
+    # Decide route
+    if ticket_id or wants_ticket or wants_inventory:
+        if ticket_id or wants_ticket:
+            tool_name = "ticket"
+        else:
+            tool_name = "inventory"
+
+        # Does the question also need general knowledge (RAG)?
+        # When there is an explicit ticket ID, treat it as a tool-only lookup
+        # *unless* the question also contains explicit policy/RAG indicators
+        # that go beyond asking about the ticket status.
+        # When there is only a keyword mention (no ID), be more conservative
+        # and also check for RAG indicators.
+        has_explicit_id = ticket_id is not None
+        wants_rag = _wants_rag(question)
+
+        if has_explicit_id and not wants_rag:
+            route = "tool"
+        elif has_explicit_id and wants_rag:
+            route = "both"
+        elif not has_explicit_id and wants_rag:
+            route = "rag"  # keyword only + RAG needs → pure RAG
+            tool_name = None
+            ticket_id = None
+        else:
+            route = "tool"  # keyword only, no RAG need → tool
+    else:
+        route = "rag"
+        ticket_id = None
+        tool_name = None
+
+    return {
+        "route": route,
+        "ticket_id_from_question": ticket_id,
+        "tool_used": tool_name,
+        "trace_steps": [
+            {
+                "node": "classify_question",
+                "order": _next_order(),
+                "output_summary": (
+                    f"route={route}, tool={tool_name}, ticket_id={ticket_id}"
+                ),
+            }
+        ],
+    }
+
+
+def _wants_rag(question: str) -> bool:
+    """Heuristic: does the question need general knowledge beyond a tool lookup?
+
+    Returns ``True`` when the question contains policy/inquiry keywords that
+    suggest the user wants an explanation, policy detail, or multi-step answer
+    — not just a ticket status.
+    """
+    q = question.lower()
+    strong_rag = (
+        "política", "policy", "procedimiento", "procedure",
+        "cómo", "como", "how to", "pasos", "steps",
+        "requisito", "requirement", "norma", "rule",
+    )
+    return any(kw in q for kw in strong_rag)
+
+
+def lookup_ticket_node(state: AgentState) -> dict:
+    """Call ``tools.lookup_ticket()`` with the ticket ID from state.
+
+    If ``ticket_id_from_question`` is set, looks up that specific ticket.
+    Otherwise attempts to list incidents by status extracted from the question.
+
+    Stores the structured result in ``tool_result`` and sets
+    ``tool_used="ticket"``.
+    """
+    question = state.get("question", "")
+    ticket_id = state.get("ticket_id_from_question")
+
+    # If no explicit ticket ID, try to extract a status filter from the question
+    status_filter = None
+    if not ticket_id:
+        # Check for common status keywords
+        status_keywords = {
+            "new": "new",
+            "open": "new",
+            "triaged": "triaged",
+            "assigned": "assigned",
+            "in progress": "in-progress",
+            "blocked": "blocked",
+            "resolved": "resolved",
+            "closed": "closed",
+        }
+        q_lower = question.lower()
+        for keyword, status_val in status_keywords.items():
+            if keyword in q_lower:
+                status_filter = status_val
+                break
+
+    try:
+        lookup_input = TicketLookupInput(
+            ticket_id=ticket_id,
+            status_filter=status_filter,
+        )
+        result = lookup_ticket(lookup_input)
+    except Exception as exc:
+        return {
+            "tool_used": "ticket",
+            "tool_result": {"found": False, "error": str(exc)},
+            "trace_steps": [
+                {
+                    "node": "lookup_ticket_node",
+                    "order": _next_order(),
+                    "output_summary": f"error during ticket lookup: {exc}",
+                }
+            ],
+        }
+
+    return {
+        "tool_used": "ticket",
+        "tool_result": result.model_dump(),
+        "trace_steps": [
+            {
+                "node": "lookup_ticket_node",
+                "order": _next_order(),
+                "output_summary": (
+                    f"ticket lookup {'found' if result.found else 'not found'}"
+                    f" (id={ticket_id})"
+                ),
+            }
+        ],
+    }
+
+
+def synthesize_node(state: AgentState) -> dict:
+    """Generate the final answer when a tool was used.
+
+    Combines ``tool_result`` (and optionally ``retrieved_context`` for the
+    "both" route) into a natural-language answer string stored in ``answer``.
+    """
+    tool_result = state.get("tool_result") or {}
+    route = state.get("route", "tool")
+    question = state.get("question", "")
+
+    found = tool_result.get("found", False)
+    error = tool_result.get("error")
+
+    if error:
+        answer = (
+            f"Lo siento, no he podido consultar la información solicitada. "
+            f"El servicio devolvió el siguiente error: {error}. "
+            f"Por favor, inténtalo de nuevo más tarde o contacta con el "
+            f"equipo de soporte."
+        )
+    elif not found:
+        answer = (
+            f"No se ha encontrado ningún resultado para tu consulta. "
+            f"Es posible que el identificador sea incorrecto o que no existan "
+            f"coincidencias en el sistema."
+        )
+    else:
+        # Build a human-friendly summary from the tool result
+        ticket_id = tool_result.get("ticket_id")
+        title = tool_result.get("title")
+        status = tool_result.get("status")
+        severity = tool_result.get("severity")
+        area = tool_result.get("responsible_area")
+        created_at = tool_result.get("created_at")
+
+        parts = [f"**Ticket: {title or ticket_id or 'N/A'}**"]
+        if status:
+            parts.append(f"- **Estado**: {status}")
+        if severity:
+            parts.append(f"- **Severidad**: {severity}")
+        if area:
+            parts.append(f"- **Área responsable**: {area}")
+        if created_at:
+            # Show only the date portion
+            parts.append(f"- **Creado**: {created_at[:10]}")
+        answer = "\n".join(parts)
+
+    # If both RAG + tool, append tool summary after RAG answer
+    if route == "both" and state.get("answer"):
+        existing = state["answer"]
+        answer = f"{existing}\n\n---\n\n**Información del ticket:**\n{answer}"
+
+    return {
+        "answer": answer,
+        "trace_steps": [
+            {
+                "node": "synthesize_node",
+                "order": _next_order(),
+                "output_summary": (
+                    f"synthesised answer ({len(answer)} chars, route={route})"
+                ),
             }
         ],
     }

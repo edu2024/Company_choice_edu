@@ -1,0 +1,29 @@
+{
+  "trace_id": "run-20261209T194223-506d35e4",
+  "question": "¿Cuál es la política de cancelación de citas?",
+  "answer": "Based on our policies:\n- HealthCore allows patients to cancel appointments up to 24 hours in advance without penalty. Late cancellations within 24 hours may incur a 5 no-show fee.",
+  "retrieved_context_count": 1,
+  "error": null,
+  "trace_steps": [
+    {
+      "node": "receive_question",
+      "order": 1,
+      "output_summary": "question normalised (45 chars)"
+    },
+    {
+      "node": "classify_question",
+      "order": 2,
+      "output_summary": "route=rag, tool=None, ticket_id=None"
+    },
+    {
+      "node": "retrieve_node",
+      "order": 3,
+      "output_summary": "1 chunks retrieved"
+    },
+    {
+      "node": "query_node",
+      "order": 4,
+      "output_summary": "answer generated (179 chars)"
+    }
+  ]
+}
