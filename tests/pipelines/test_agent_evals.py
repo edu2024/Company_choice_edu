@@ -76,23 +76,32 @@ class TestAgentEvals(unittest.TestCase):
             "guard_events": [],
             "sanitised_context": None,
             "external_was_tainted": None,
+            # Memory fields
+            "memory_proposal": None,
+            "pending_proposal": None,
+            "memory_intent": None,
+            "memory_synthesis": None,
+            "memory_audit_log": [],
+            "memory_store_snapshot": None,
         }
 
         final = self.graph.invoke(state)
         steps = final.get("trace_steps", [])
 
-        # Must have at least 6 steps: receive, guard_input, classify, retrieve, query, guard_output
-        self.assertGreaterEqual(len(steps), 6)
+        # Must have at least 8 steps (load_memory and memory nodes added)
+        self.assertGreaterEqual(len(steps), 8)
 
         # Extract node names in order
         node_order = [s["node"] for s in steps]
         expected_sequence = [
             "receive_question",
             "guard_input_node",
+            "load_memory_node",
             "classify_question",
             "retrieve_node",
             "query_node",
             "guard_output_node",
+            "memory_node",
         ]
         for i, expected_node in enumerate(expected_sequence):
             self.assertEqual(
@@ -193,13 +202,15 @@ class TestAgentEvals(unittest.TestCase):
             "retrieve_node must not execute in tool-only path",
         )
 
-        # Trace must contain guard_input → classify → lookup_ticket → sanitise_external → synthesize → guard_output
+        # Trace must contain guard_input → load_memory → classify → lookup_ticket → sanitise_external → synthesize → guard_output → memory
         self.assertIn("guard_input_node", node_names)
+        self.assertIn("load_memory_node", node_names)
         self.assertIn("classify_question", node_names)
         self.assertIn("lookup_ticket_node", node_names)
         self.assertIn("sanitise_external_node", node_names)
         self.assertIn("synthesize_node", node_names)
         self.assertIn("guard_output_node", node_names)
+        self.assertIn("memory_node", node_names)
 
     # ------------------------------------------------------------------
     # Test 5 — Routing: policy question → RAG path
@@ -229,13 +240,15 @@ class TestAgentEvals(unittest.TestCase):
             "Policy question must route to 'rag'",
         )
 
-        # Trace must contain guard_input → retrieve → query → guard_output
+        # Trace must contain guard_input → load_memory → retrieve → query → guard_output → memory
         steps = _read_trace(result)
         node_names = [s["node"] for s in steps]
         self.assertIn("guard_input_node", node_names)
+        self.assertIn("load_memory_node", node_names)
         self.assertIn("retrieve_node", node_names)
         self.assertIn("query_node", node_names)
         self.assertIn("guard_output_node", node_names)
+        self.assertIn("memory_node", node_names)
         self.assertNotIn("lookup_ticket_node", node_names)
 
     # ------------------------------------------------------------------

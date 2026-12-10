@@ -86,3 +86,11 @@ class AgentState(TypedDict):
     guard_events: Annotated[list[dict], operator.add]
     sanitised_context: str | None
     external_was_tainted: bool | None
+
+    # --- Memory fields (Hito 8 Part 1) ---
+    memory_proposal: dict | None         # Raw proposal from LLM (before PHI check)
+    pending_proposal: dict | None        # Ephemeral proposal awaiting user confirmation
+    memory_intent: str | None            # Classified intent: "approve"|"reject"|"edit"|"unclear"
+    memory_synthesis: str | None         # The user's reply that prompted the proposal
+    memory_audit_log: Annotated[list[dict], operator.add]  # Append-only audit trail
+    memory_store_snapshot: dict | None   # Loaded memory for prompt injection

@@ -9,6 +9,10 @@ Part 2 adds external-tool routing:
 
 Part 2 (guardrails) adds three guard nodes:
   receive → guard_input → classify → (sanitise_external) → synthesize → guard_output → END
+
+Part 1 (memory) adds two memory nodes:
+  guard_input → load_memory → classify  (load persisted memory early)
+  guard_output → memory → END            (proposal lifecycle after response)
 """
 
 from langgraph.graph import END, StateGraph
@@ -19,7 +23,9 @@ from services.agent.nodes import (
     classify_question,
     guard_input_node,
     guard_output_node,
+    load_memory_node,
     lookup_ticket_node,
+    memory_node,
     query_node,
     receive_question,
     retrieve_node,
@@ -44,7 +50,7 @@ def after_receive(state: AgentState) -> str:
 
 
 def after_guard_input(state: AgentState) -> str:
-    """After input guard, route to ``classify`` or ``END`` on block/redirect.
+    """After input guard, route to ``load_memory`` or ``END`` on block/redirect.
 
     If the guard triggered a ``"block"`` or ``"redirect"`` action, the answer
     is already pre-filled with the appropriate fallback, so we short-circuit
@@ -52,6 +58,13 @@ def after_guard_input(state: AgentState) -> str:
     """
     guard_action = state.get("guard_action")
     if guard_action in ("block", "redirect"):
+        return "end"
+    return "load_memory"
+
+
+def after_load_memory(state: AgentState) -> str:
+    """After loading memory, route to ``classify`` or ``END`` on error."""
+    if state.get("error"):
         return "end"
     return "classify"
 
@@ -113,7 +126,12 @@ def after_synthesize(state: AgentState) -> str:
 
 
 def after_guard_output(state: AgentState) -> str:
-    """After output guard, always route to ``END``."""
+    """After output guard, route to ``memory`` node for proposal lifecycle."""
+    return "memory"
+
+
+def after_memory(state: AgentState) -> str:
+    """After memory node, always route to ``END``."""
     return "end"
 
 
@@ -139,6 +157,8 @@ def build_agent_graph() -> StateGraph:
     builder.add_node("sanitise_external", sanitise_external_node)
     builder.add_node("synthesize", synthesize_node)
     builder.add_node("guard_output", guard_output_node)
+    builder.add_node("load_memory", load_memory_node)
+    builder.add_node("memory", memory_node)
 
     # -- entry point ---------------------------------------------------------
     builder.set_entry_point("receive_question")
@@ -151,10 +171,17 @@ def build_agent_graph() -> StateGraph:
         {"guard_input": "guard_input", "end": END},
     )
 
-    # guard_input → classify (or END on block/redirect)
+    # guard_input → load_memory (or END on block/redirect)
     builder.add_conditional_edges(
         "guard_input",
         after_guard_input,
+        {"load_memory": "load_memory", "end": END},
+    )
+
+    # load_memory → classify (or END on error)
+    builder.add_conditional_edges(
+        "load_memory",
+        after_load_memory,
         {"classify": "classify", "end": END},
     )
 
@@ -203,10 +230,17 @@ def build_agent_graph() -> StateGraph:
         {"guard_output": "guard_output"},
     )
 
-    # guard_output → END
+    # guard_output → memory
     builder.add_conditional_edges(
         "guard_output",
         after_guard_output,
+        {"memory": "memory"},
+    )
+
+    # memory → END
+    builder.add_conditional_edges(
+        "memory",
+        after_memory,
         {"end": END},
     )
 
@@ -258,6 +292,13 @@ def run_agent(question: str) -> dict:
         "guard_events": [],
         "sanitised_context": None,
         "external_was_tainted": None,
+        # Memory fields (Hito 8 Part 1)
+        "memory_proposal": None,
+        "pending_proposal": None,
+        "memory_intent": None,
+        "memory_synthesis": None,
+        "memory_audit_log": [],
+        "memory_store_snapshot": None,
     }
 
     final_state = graph.invoke(initial_state)
@@ -285,4 +326,11 @@ def run_agent(question: str) -> dict:
         "guard_failure_type": final_state.get("guard_failure_type"),
         "guard_matched_pattern": final_state.get("guard_matched_pattern"),
         "guard_summary": guard_summary,
+        # Memory fields
+        "memory_proposal": final_state.get("memory_proposal"),
+        "pending_proposal": final_state.get("pending_proposal"),
+        "memory_intent": final_state.get("memory_intent"),
+        "memory_synthesis": final_state.get("memory_synthesis"),
+        "memory_audit_log": final_state.get("memory_audit_log", []),
+        "memory_store_snapshot": final_state.get("memory_store_snapshot"),
     }

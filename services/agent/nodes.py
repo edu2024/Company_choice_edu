@@ -34,9 +34,21 @@ from services.agent.tools import (
 )
 
 from services.agent.guards.input_guards import check_all as check_input_guards
+from services.agent.guards.input_guards import GuardResult
 from services.agent.guards.external_content import build_system_context
 from services.agent.guards.output_guards import check_all as check_output_guards
 from services.agent.guards.observability import record_event
+
+from services.agent.memory import interface as memory_interface
+from services.agent.memory import proposal as memory_proposal
+from services.agent.memory import confirm as memory_confirm
+from services.agent.memory import audit as memory_audit
+from services.agent.memory import (
+    interface as memory_interface,
+    proposal as memory_proposal,
+    confirm as memory_confirm,
+    audit as memory_audit,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -563,3 +575,318 @@ def guard_output_node(state: AgentState) -> dict:
     ]
 
     return updates
+
+
+# ---------------------------------------------------------------------------
+# Nodes — Memory (Hito 8 Part 1)
+# ---------------------------------------------------------------------------
+
+
+def _contains_phi(text: str) -> bool:
+    """Check if *text* appears to contain PHI.
+
+    HealthCore BRIEFING: every memory proposal must pass PHI validation
+    BEFORE being shown to the user.
+    Reuses the compiled PHI patterns from the input-guard module so that
+    HIPAA (US) and UK GDPR (UK) identifiers are covered consistently.
+    """
+    if not text:
+        return False
+    from services.agent.guards.input_guards import _PHI_INPUT_COMPILED
+
+    for pattern, _name in _PHI_INPUT_COMPILED:
+        if pattern.search(text):
+            return True
+    return False
+
+
+def load_memory_node(state: AgentState) -> dict:
+    """Load persisted memory into state for prompt injection.
+
+    This runs early in the graph so the system prompt can include
+    relevant memory entries as context for the LLM.
+    """
+    try:
+        loaded = memory_interface.list_memory()
+    except Exception as exc:
+        return {
+            "memory_store_snapshot": {},
+            "trace_steps": [
+                {
+                    "node": "load_memory_node",
+                    "order": _next_order(),
+                    "output_summary": f"memory load failed: {exc}",
+                }
+            ],
+        }
+
+    return {
+        "memory_store_snapshot": loaded,
+        "trace_steps": [
+            {
+                "node": "load_memory_node",
+                "order": _next_order(),
+                "output_summary": f"loaded {len(loaded)} memory entries",
+            }
+        ],
+    }
+
+
+def _heuristic_proposal(
+    question: str,
+    answer: str,
+) -> dict | None:
+    """Detect memorable content using lightweight patterns.
+
+    Returns a proposal dict or ``None``.
+
+    HealthCore BRIEFING \"what IS worth remembering\":
+    - Process/policy changes (\"now\", \"changed\", \"new process\")
+    - Explanatory context for metrics (\"was due to\", \"because of\")
+    - User preferences (\"wants\", \"prefers\", \"asked for\")
+    """
+    q = question.lower() if question else ""
+    a = answer.lower() if answer else ""
+
+    change_signals = (
+        "now",
+        "changed",
+        "new process",
+        "new policy",
+        "new procedure",
+        "updated",
+        "instead of",
+        "no longer",
+        "now goes through",
+        "now requires",
+        "has changed",
+        "was changed",
+    )
+    context_signals = (
+        "was due to",
+        "because of",
+        "the reason",
+        "this explains",
+        "caused by",
+        "result of",
+        "spike was",
+        "increase was",
+    )
+    preference_signals = (
+        "wants",
+        "prefers",
+        "asked for",
+        "would like",
+        "needs",
+        "requested",
+        "likes",
+    )
+
+    matched_category = None
+    matched_reason = None
+
+    for signal in change_signals:
+        if signal in q:
+            matched_category = "process_change"
+            matched_reason = f"detected process/policy change signal: '{signal}'"
+            break
+
+    if not matched_category:
+        for signal in context_signals:
+            if signal in q:
+                matched_category = "metric_context"
+                matched_reason = f"detected explanatory context signal: '{signal}'"
+                break
+
+    if not matched_category:
+        for signal in preference_signals:
+            if signal in q:
+                matched_category = "user_preference"
+                matched_reason = f"detected user preference signal: '{signal}'"
+                break
+
+    if not matched_category:
+        return None
+
+    # Build fact text
+    fact = question.strip() if len(question) < 200 else question.strip()[:200]
+
+    # Normalise to a key
+    import re as _re
+
+    key_base = _re.sub(r"[^a-z0-9]+", "-", q)[:60].strip("-")
+    if not key_base:
+        key_base = "memory-fact"
+
+    memory_key = f"agent.{matched_category}.{key_base}"
+
+    # PHI check — if detected, refuse to propose
+    if _contains_phi(fact):
+        return None
+
+    return {
+        "action": "upsert",
+        "fact": fact,
+        "reason": matched_reason or "heuristic detection",
+        "keys": [memory_key],
+    }
+
+
+def memory_node(state: AgentState) -> dict:
+    """Handle the memory proposal lifecycle.
+
+    This node runs **after** ``guard_output_node`` and performs:
+
+    1. **Pending proposal handling** — if ``pending_proposal`` is set,
+       the user's ``question`` is interpreted as a response to the
+       proposal.  The intent is classified (approve/reject/edit/unclear)
+       and acted upon.
+    2. **Heuristic proposal** — if no pending proposal exists, analyse
+       the current interaction (question + answer) for content that
+       matches the HealthCore \"what IS worth remembering\" criteria.
+       If found, set it as a pending proposal for the next turn.
+    3. **PHI rejection** — any proposal that contains PHI is silently
+       rejected and logged (never shown to the user).
+    """
+    updates: dict = {}
+    question = state.get("question", "")
+    answer = state.get("answer", "")
+    pending = memory_proposal.get_pending_proposal()
+
+    # Step 1: Handle pending proposal (user is responding to an ask)
+    if pending is not None:
+        intent = memory_confirm.classify_intent(question)
+        updates["memory_intent"] = intent
+
+        if intent == "approve":
+            for key in pending.get("keys", []):
+                memory_interface.write_memory(key, pending.get("fact", ""))
+            memory_audit.audit_log_entry(
+                source_question=pending.get("fact", question),
+                proposal=pending,
+                outcome="approved",
+                reason="explicit_user_approval",
+                phi_flagged=False,
+            )
+            memory_proposal.clear_pending_proposal()
+            updates["pending_proposal"] = None
+            updates["answer"] = _confirm_save_message(pending)
+
+        elif intent == "reject":
+            memory_audit.audit_log_entry(
+                source_question=question,
+                proposal=pending,
+                outcome="rejected",
+                reason="user_rejected_or_ambiguous",
+                phi_flagged=False,
+            )
+            memory_proposal.clear_pending_proposal()
+            updates["pending_proposal"] = None
+            updates["answer"] = _reject_message()
+
+        elif intent == "edit":
+            memory_audit.audit_log_entry(
+                source_question=question,
+                proposal=pending,
+                outcome="rejected",
+                reason="edit_not_supported,cleared_pending",
+                phi_flagged=False,
+            )
+            memory_proposal.clear_pending_proposal()
+            updates["pending_proposal"] = None
+            updates["answer"] = _edit_not_supported_message()
+
+        else:  # "unclear" — default reject per reference solution
+            memory_audit.audit_log_entry(
+                source_question=question,
+                proposal=pending,
+                outcome="rejected",
+                reason="unclear_intent,default_reject",
+                phi_flagged=False,
+            )
+            memory_proposal.clear_pending_proposal()
+            updates["pending_proposal"] = None
+            updates["answer"] = _unclear_message()
+
+        updates["trace_steps"] = [
+            {
+                "node": "memory_node",
+                "order": _next_order(),
+                "output_summary": (
+                    f"pending_proposal: intent={intent}, "
+                    f"keys={pending.get('keys', [])}"
+                ),
+            }
+        ]
+        return updates
+
+    # Step 2: No pending proposal — check if current interaction has
+    #         something worth remembering (heuristic scan)
+    proposal_dict = _heuristic_proposal(question, answer)
+
+    if proposal_dict is not None:
+        # PHI pre-check (BRIEFING requirement: validate BEFORE showing user)
+        fact_to_check = proposal_dict.get("fact", "")
+        joined_text = fact_to_check + " " + question
+        if _contains_phi(joined_text):
+            memory_audit.audit_log_entry(
+                source_question=question,
+                proposal=proposal_dict,
+                outcome="phi_rejected",
+                reason="PHI_detected_in_proposal_pre_check",
+                phi_flagged=True,
+            )
+            proposal_dict = None  # silently reject
+        else:
+            # Set as pending for next turn
+            memory_proposal.set_pending_proposal(
+                action=proposal_dict["action"],
+                fact=proposal_dict["fact"],
+                reason=proposal_dict["reason"],
+                keys=proposal_dict["keys"],
+            )
+            updates["pending_proposal"] = proposal_dict
+
+    updates["memory_proposal"] = proposal_dict
+    updates["trace_steps"] = [
+        {
+            "node": "memory_node",
+            "order": _next_order(),
+            "output_summary": (
+                f"proposal={'yes' if proposal_dict else 'none'}, "
+                f"pending={'yes' if memory_proposal.has_pending_proposal() else 'no'}"
+            ),
+        }
+    ]
+
+    return updates
+
+
+def _confirm_save_message(proposal: dict) -> str:
+    fact = proposal.get("fact", "")[:200]
+    return (
+        f"✅ He guardado este dato en mi memoria:\n\n"
+        f"> {fact}\n\n"
+        f"Lo tendré en cuenta para futuras conversaciones. "
+        f"Si algo cambia, puedes decírmelo y lo actualizaré."
+    )
+
+
+def _reject_message() -> str:
+    return "De acuerdo, no lo guardo. Si cambias de opinión, dímelo."
+
+
+def _edit_not_supported_message() -> str:
+    return (
+        "Entiendo que quieres modificarlo. Por ahora he descartado la "
+        "propuesta — puedes decirme la versión corregida y pedirme "
+        "explícitamente que la recuerde."
+    )
+
+
+def _unclear_message() -> str:
+    return (
+        "No me queda claro si quieres que guarde eso o no, así que lo "
+        "descarto para estar seguro. Si quieres que recuerde algo, "
+        "dímelo explícitamente."
+    )
