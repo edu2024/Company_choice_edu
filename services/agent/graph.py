@@ -6,6 +6,9 @@ are caught at startup, not on the first request.
 
 Part 2 adds external-tool routing:
   receive → classify → tool/retrieve/synthesize → END
+
+Part 2 (guardrails) adds three guard nodes:
+  receive → guard_input → classify → (sanitise_external) → synthesize → guard_output → END
 """
 
 from langgraph.graph import END, StateGraph
@@ -14,12 +17,16 @@ from services.agent.state import AgentState
 from services.agent.nodes import (
     _reset_order_counter,
     classify_question,
+    guard_input_node,
+    guard_output_node,
     lookup_ticket_node,
     query_node,
     receive_question,
     retrieve_node,
+    sanitise_external_node,
     synthesize_node,
 )
+from services.agent.guards.observability import reset_session, session_summary
 from services.agent.tracing import new_trace_id, persist_trace
 
 
@@ -28,10 +35,23 @@ from services.agent.tracing import new_trace_id, persist_trace
 # ---------------------------------------------------------------------------
 
 def after_receive(state: AgentState) -> str:
-    """After normalising, route to ``classify`` or ``END`` on error."""
+    """After normalising, route to ``guard_input`` or ``END`` on error."""
     if state.get("error"):
         return "end"
     if not state.get("question", "").strip():
+        return "end"
+    return "guard_input"
+
+
+def after_guard_input(state: AgentState) -> str:
+    """After input guard, route to ``classify`` or ``END`` on block/redirect.
+
+    If the guard triggered a ``"block"`` or ``"redirect"`` action, the answer
+    is already pre-filled with the appropriate fallback, so we short-circuit
+    to ``END``.
+    """
+    guard_action = state.get("guard_action")
+    if guard_action in ("block", "redirect"):
         return "end"
     return "classify"
 
@@ -39,16 +59,12 @@ def after_receive(state: AgentState) -> str:
 def after_classify(state: AgentState) -> str:
     """Decide which path to take based on ``route``.
 
-    - ``"rag"`` → retrieve (and then query as before)
-    - ``"tool"`` → lookup_ticket (then synthesize → END)
-    - ``"both"`` → retrieve → query → lookup_ticket → synthesize → END
+    - ``"rag"`` → retrieve (and then query)
+    - ``"tool"`` → lookup_ticket (then sanitise_external → synthesize)
+    - ``"both"`` → retrieve → query → lookup_ticket → sanitise_external → synthesize
     """
     route = state.get("route", "rag")
     if route == "tool":
-        tool = state.get("tool_used")
-        if tool == "ticket":
-            return "lookup_ticket"
-        # Inventory tool (stretch) — same pattern
         return "lookup_ticket"
     # "rag" or "both": both start with retrieval
     return "retrieve"
@@ -65,21 +81,40 @@ def after_retrieve(state: AgentState) -> str:
 
 
 def after_query(state: AgentState) -> str:
-    """After query, route to tool lookup or END."""
+    """After query, route to tool lookup or guard_output.
+
+    - ``"both"`` → lookup_ticket (then sanitise_external → synthesize → guard_output)
+    - ``"rag"`` → guard_output directly
+    """
     route = state.get("route", "rag")
     if route == "both":
-        tool = state.get("tool_used")
-        if tool == "ticket":
-            return "lookup_ticket"
         return "lookup_ticket"
-    return "end"
+    return "guard_output"
 
 
 def after_tool(state: AgentState) -> str:
-    """After tool lookup, route to ``synthesize`` or ``END`` on error."""
+    """After tool lookup, route to ``sanitise_external`` or ``END`` on error."""
     if state.get("error"):
         return "end"
+    return "sanitise_external"
+
+
+def after_sanitise_external(state: AgentState) -> str:
+    """After sanitising external content, route to ``synthesize``."""
     return "synthesize"
+
+
+def after_synthesize(state: AgentState) -> str:
+    """After synthesis, route to ``guard_output``.
+
+    (May be extended in the future with additional post-processing.)
+    """
+    return "guard_output"
+
+
+def after_guard_output(state: AgentState) -> str:
+    """After output guard, always route to ``END``."""
+    return "end"
 
 
 # ---------------------------------------------------------------------------
@@ -96,31 +131,40 @@ def build_agent_graph() -> StateGraph:
 
     # -- nodes ---------------------------------------------------------------
     builder.add_node("receive_question", receive_question)
+    builder.add_node("guard_input", guard_input_node)
     builder.add_node("classify", classify_question)
     builder.add_node("retrieve", retrieve_node)
     builder.add_node("query", query_node)
     builder.add_node("lookup_ticket", lookup_ticket_node)
+    builder.add_node("sanitise_external", sanitise_external_node)
     builder.add_node("synthesize", synthesize_node)
+    builder.add_node("guard_output", guard_output_node)
 
     # -- entry point ---------------------------------------------------------
     builder.set_entry_point("receive_question")
 
     # -- conditional edges ---------------------------------------------------
-    # receive → classify (or END on error)
+    # receive → guard_input (or END on error)
     builder.add_conditional_edges(
         "receive_question",
         after_receive,
+        {"guard_input": "guard_input", "end": END},
+    )
+
+    # guard_input → classify (or END on block/redirect)
+    builder.add_conditional_edges(
+        "guard_input",
+        after_guard_input,
         {"classify": "classify", "end": END},
     )
 
-    # classify → retrieve / lookup_ticket (or END)
+    # classify → retrieve / lookup_ticket
     builder.add_conditional_edges(
         "classify",
         after_classify,
         {
             "retrieve": "retrieve",
             "lookup_ticket": "lookup_ticket",
-            "end": END,
         },
     )
 
@@ -131,22 +175,40 @@ def build_agent_graph() -> StateGraph:
         {"query": "query", "end": END},
     )
 
-    # query → lookup_ticket (both route) or END (rag-only route)
+    # query → lookup_ticket (both route) or guard_output (rag-only route)
     builder.add_conditional_edges(
         "query",
         after_query,
-        {"lookup_ticket": "lookup_ticket", "end": END},
+        {"lookup_ticket": "lookup_ticket", "guard_output": "guard_output"},
     )
 
-    # lookup_ticket → synthesize (or END on error)
+    # lookup_ticket → sanitise_external (or END on error)
     builder.add_conditional_edges(
         "lookup_ticket",
         after_tool,
-        {"synthesize": "synthesize", "end": END},
+        {"sanitise_external": "sanitise_external", "end": END},
     )
 
-    # synthesize → END
-    builder.add_edge("synthesize", END)
+    # sanitise_external → synthesize
+    builder.add_conditional_edges(
+        "sanitise_external",
+        after_sanitise_external,
+        {"synthesize": "synthesize"},
+    )
+
+    # synthesize → guard_output
+    builder.add_conditional_edges(
+        "synthesize",
+        after_synthesize,
+        {"guard_output": "guard_output"},
+    )
+
+    # guard_output → END
+    builder.add_conditional_edges(
+        "guard_output",
+        after_guard_output,
+        {"end": END},
+    )
 
     # -- compile -------------------------------------------------------------
     # Compilation validates structure — missing nodes, unreachable paths, etc.
@@ -174,6 +236,9 @@ def run_agent(question: str) -> dict:
     _reset_order_counter()
     trace_id = new_trace_id()
 
+    # Reset guardrail session events for each invocation
+    reset_session()
+
     graph = build_agent_graph()
 
     initial_state: AgentState = {
@@ -186,12 +251,22 @@ def run_agent(question: str) -> dict:
         "tool_result": None,
         "route": None,
         "ticket_id_from_question": None,
+        # Guardrail fields
+        "guard_action": None,
+        "guard_failure_type": None,
+        "guard_matched_pattern": None,
+        "guard_events": [],
+        "sanitised_context": None,
+        "external_was_tainted": None,
     }
 
     final_state = graph.invoke(initial_state)
 
     # Persist trace for observability
     trace_path = persist_trace(trace_id, final_state)
+
+    # Gather guardrail summary for observability
+    guard_summary = session_summary()
 
     return {
         "answer": final_state.get("answer"),
@@ -206,4 +281,8 @@ def run_agent(question: str) -> dict:
             if final_state.get("retrieved_context")
             else 0
         ),
+        "guard_action": final_state.get("guard_action"),
+        "guard_failure_type": final_state.get("guard_failure_type"),
+        "guard_matched_pattern": final_state.get("guard_matched_pattern"),
+        "guard_summary": guard_summary,
     }

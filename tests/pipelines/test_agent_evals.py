@@ -6,6 +6,7 @@ without requiring a live LLM or Qdrant connection.  They mock the RAG
 ``retrieve()`` call so the graph can be exercised in isolation.
 
 Part 2 adds routing/fallback evals for external tools (ticket lookup).
+Part 2 (guardrails) adds guard node checks to all test traces.
 """
 
 import json
@@ -48,7 +49,7 @@ class TestAgentEvals(unittest.TestCase):
     # ------------------------------------------------------------------
     @patch("services.agent.nodes.retrieve")
     def test_node_order_trace(self, mock_retrieve):
-        """RAG question: trace shows classify → retrieve → query (no tool)."""
+        """RAG question: trace shows guard_input → classify → retrieve → query → guard_output."""
         mock_retrieve.return_value = [
             {
                 "id": "1",
@@ -69,21 +70,29 @@ class TestAgentEvals(unittest.TestCase):
             "tool_result": None,
             "route": None,
             "ticket_id_from_question": None,
+            "guard_action": None,
+            "guard_failure_type": None,
+            "guard_matched_pattern": None,
+            "guard_events": [],
+            "sanitised_context": None,
+            "external_was_tainted": None,
         }
 
         final = self.graph.invoke(state)
         steps = final.get("trace_steps", [])
 
-        # Must have at least 4 steps: receive, classify, retrieve, query
-        self.assertGreaterEqual(len(steps), 4)
+        # Must have at least 6 steps: receive, guard_input, classify, retrieve, query, guard_output
+        self.assertGreaterEqual(len(steps), 6)
 
         # Extract node names in order
         node_order = [s["node"] for s in steps]
         expected_sequence = [
             "receive_question",
+            "guard_input_node",
             "classify_question",
             "retrieve_node",
             "query_node",
+            "guard_output_node",
         ]
         for i, expected_node in enumerate(expected_sequence):
             self.assertEqual(
@@ -184,10 +193,13 @@ class TestAgentEvals(unittest.TestCase):
             "retrieve_node must not execute in tool-only path",
         )
 
-        # Trace must contain classify → lookup_ticket → synthesize
+        # Trace must contain guard_input → classify → lookup_ticket → sanitise_external → synthesize → guard_output
+        self.assertIn("guard_input_node", node_names)
         self.assertIn("classify_question", node_names)
         self.assertIn("lookup_ticket_node", node_names)
+        self.assertIn("sanitise_external_node", node_names)
         self.assertIn("synthesize_node", node_names)
+        self.assertIn("guard_output_node", node_names)
 
     # ------------------------------------------------------------------
     # Test 5 — Routing: policy question → RAG path
@@ -217,11 +229,13 @@ class TestAgentEvals(unittest.TestCase):
             "Policy question must route to 'rag'",
         )
 
-        # Trace must contain retrieve_node and query_node
+        # Trace must contain guard_input → retrieve → query → guard_output
         steps = _read_trace(result)
         node_names = [s["node"] for s in steps]
+        self.assertIn("guard_input_node", node_names)
         self.assertIn("retrieve_node", node_names)
         self.assertIn("query_node", node_names)
+        self.assertIn("guard_output_node", node_names)
         self.assertNotIn("lookup_ticket_node", node_names)
 
     # ------------------------------------------------------------------

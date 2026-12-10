@@ -13,6 +13,15 @@ New nodes added for Part 2 (external tools)
   extracted ticket ID and stores the structured result.
 - ``synthesize_node`` — produces the final answer from a tool result
   (or combines tool result + RAG context for the "both" route).
+
+New nodes added for Part 2 (guardrails)
+----------------------------------------
+- ``guard_input_node`` — runs input guards (jailbreak, personal use, PHI,
+  casual) and short-circuits if any triggers.
+- ``sanitise_external_node`` — wraps RAG chunks and tool results in safe
+  ``<untrusted_source>`` tags before prompt assembly.
+- ``guard_output_node`` — validates the final answer (system-prompt leakage,
+  PHI leakage, structure) before returning.
 """
 
 from services.agent.state import AgentState
@@ -23,6 +32,11 @@ from services.agent.tools import (
     extract_ticket_id,
     lookup_ticket,
 )
+
+from services.agent.guards.input_guards import check_all as check_input_guards
+from services.agent.guards.external_content import build_system_context
+from services.agent.guards.output_guards import check_all as check_output_guards
+from services.agent.guards.observability import record_event
 
 
 # ---------------------------------------------------------------------------
@@ -385,3 +399,167 @@ def synthesize_node(state: AgentState) -> dict:
             }
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# Nodes — Guardrails (Part 2)
+# ---------------------------------------------------------------------------
+
+def guard_input_node(state: AgentState) -> dict:
+    """Run input guards on the question.
+
+    Checks (in order of severity):
+      1. Instruction override / jailbreak → ``action="block"``
+      2. Personal use → ``action="block"``
+      3. PHI input → ``action="block"``
+      4. Casual / trivia → ``action="redirect"``
+
+    If any guard triggers, sets ``guard_action``, ``guard_failure_type``,
+    ``guard_matched_pattern`` and pre-fills ``answer`` with the appropriate
+    fallback message so the graph can route directly to ``END``.
+    """
+    question = state.get("question", "")
+    result = check_input_guards(question)
+
+    guard_action = result.action
+    guard_failure_type = result.failure_type
+    guard_matched_pattern = result.matched_pattern
+
+    # Record event for observability
+    if guard_action in ("block", "redirect"):
+        record_event(
+            guardrail=guard_matched_pattern or guard_failure_type or guard_action,
+            failure_type=guard_failure_type or "content",
+            action=guard_action,
+            message_preview=question,
+            matched_pattern=guard_matched_pattern,
+        )
+
+    updates: dict = {
+        "guard_action": guard_action,
+        "guard_failure_type": guard_failure_type,
+        "guard_matched_pattern": guard_matched_pattern,
+    }
+
+    # If the guard triggered, pre-fill the answer so the graph can short-circuit
+    if guard_action in ("block", "redirect"):
+        updates["answer"] = result.message
+
+    # Add trace step
+    updates["trace_steps"] = [
+        {
+            "node": "guard_input_node",
+            "order": _next_order(),
+            "output_summary": (
+                f"guard_action={guard_action}, "
+                f"failure_type={guard_failure_type}, "
+                f"pattern={guard_matched_pattern}"
+            ),
+        }
+    ]
+
+    return updates
+
+
+def sanitise_external_node(state: AgentState) -> dict:
+    """Wrap RAG chunks and tool results in safe ``<untrusted_source>`` tags.
+
+    Produces a single string ``sanitised_context`` that the synthesise step
+    inserts into the system prompt.  Also records an event if any content
+    was tainted (contained system-mimicry patterns).
+    """
+    chunks = state.get("retrieved_context") or []
+    tool_result = state.get("tool_result")
+
+    try:
+        safe = build_system_context(chunks, tool_result)
+    except Exception as exc:
+        return {
+            "sanitised_context": f"<untrusted_source error=\"{exc}\" />",
+            "external_was_tainted": None,
+            "trace_steps": [
+                {
+                    "node": "sanitise_external_node",
+                    "order": _next_order(),
+                    "output_summary": f"sanitisation error: {exc}",
+                }
+            ],
+        }
+
+    if safe.was_tainted:
+        record_event(
+            guardrail="external_taint",
+            failure_type="content",
+            action="sanitize",
+            message_preview=f"fields: {safe.sanitised_fields}",
+            matched_pattern="system-mimicry-in-content",
+        )
+
+    return {
+        "sanitised_context": safe.safe_string,
+        "external_was_tainted": safe.was_tainted,
+        "trace_steps": [
+            {
+                "node": "sanitise_external_node",
+                "order": _next_order(),
+                "output_summary": (
+                    f"tainted={safe.was_tainted}, "
+                    f"fields={safe.sanitised_fields}"
+                ),
+            }
+        ],
+    }
+
+
+def guard_output_node(state: AgentState) -> dict:
+    """Run output guards on the generated answer.
+
+    Checks (in order):
+      1. Structural validity (empty check, length, raw JSON).
+      2. System-prompt leakage.
+      3. PHI leakage.
+
+    If any guard triggers, the answer is replaced with a safe fallback
+    and the event is recorded for observability.
+    """
+    answer = state.get("answer") or ""
+    result = check_output_guards(answer)
+
+    guard_action = result.action
+    guard_failure_type = result.failure_type
+    guard_matched_pattern = result.matched_pattern
+
+    updates: dict = {}
+
+    if guard_action in ("block", "sanitize"):
+        record_event(
+            guardrail=guard_matched_pattern or guard_failure_type or "output_guard",
+            failure_type=guard_failure_type or "structural",
+            action=guard_action,
+            message_preview=answer,
+            matched_pattern=guard_matched_pattern,
+        )
+
+    if guard_action == "block":
+        updates["answer"] = result.message
+    elif guard_action == "sanitize":
+        # For structural issues like length, keep the answer as-is but truncate
+        if "truncated" in (guard_matched_pattern or ""):
+            updates["answer"] = answer[:10000]
+        else:
+            updates["answer"] = result.message
+
+    # If the guard passes, leave answer unchanged
+    updates["trace_steps"] = [
+        {
+            "node": "guard_output_node",
+            "order": _next_order(),
+            "output_summary": (
+                f"guard_action={guard_action}, "
+                f"failure_type={guard_failure_type}, "
+                f"pattern={guard_matched_pattern}"
+            ),
+        }
+    ]
+
+    return updates
